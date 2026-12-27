@@ -1,10 +1,14 @@
 name: Build Android APK
 on: [push]
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build with Buildozer
-        uses: ArtemSBulgakov/buildozer-action@v1
-        
+ build:
+  runs-on: ubuntu-latest
+steps:
+  - uses: actions/checkout@v4
+  - name: Install Buildozer
+run: |
+     sudo apt update
+sudo apt install -y python3-pip git.
+pip install --break-system-packages buildozer
+- name: Build APK
+    run: buildozer android debug
