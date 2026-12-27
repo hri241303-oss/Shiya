@@ -40,7 +40,7 @@ android.minapi = 21
 android.ndk = 25b
 
 # (str) Android build tools version (Fixed to prevent 38.0.0rc2 error)
-android.build_tools_version = 33.0.2
+android.build_tools_version = 34.0.0
 
 # (bool) If True, then automatically accept SDK license
 android.accept_sdk_license = True
