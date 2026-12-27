@@ -1,0 +1,151 @@
+on:
+  pull_request: {}
+  push:
+    branches: main
+
+name: Continuous integration
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        RUST:
+          - nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ matrix.RUST }}
+          components: rustfmt, clippy
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.RUST }}-cargo-2-${{ hashFiles('**/Cargo.toml') }}
+
+      - run: cargo fmt --all -- --check
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  ci:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        RUST:
+          # MSRV
+          - VERSION: "1.83.0"
+            FLAGS: ""
+
+          - VERSION: stable
+            FLAGS: ""
+          - VERSION: stable
+            FLAGS: "--no-default-features --features std"
+          - VERSION: stable
+            FLAGS: "--no-default-features"
+            SKIP_TESTS: true
+          - VERSION: beta
+            FLAGS: ""
+          - VERSION: beta
+            FLAGS: "--no-default-features --features std"
+          - VERSION: nightly
+            FLAGS: ""
+          - VERSION: nightly
+            FLAGS: "--no-default-features --features std"
+          - VERSION: nightly
+            FLAGS: "-Z direct-minimal-versions"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ matrix.RUST.VERSION }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.RUST.VERSION }}-cargo-2-${{ hashFiles('**/Cargo.toml') }}
+
+      - run: |
+          cargo generate-lockfile
+          cargo update -p clap --precise 4.5.61
+          cargo update -p clap_lex --precise 1.0.1
+        if: matrix.RUST.VERSION == '1.83.0'
+
+      - run: cargo check --workspace --tests ${{ matrix.RUST.FLAGS }}
+      - run: cargo test --workspace ${{ matrix.RUST.FLAGS }}
+        if: "${{ !matrix.RUST.SKIP_TESTS }}"
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.90"
+          components: llvm-tools-preview
+
+      - run: sudo apt update && sudo apt-get install -y lcov
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-cache
+        with:
+          path: target/
+          key: ${{ runner.os }}-cargo-5-${{ hashFiles('**/Cargo.toml') }}
+
+      - run: cargo test
+        env:
+          RUSTFLAGS: "-Cinstrument-coverage"
+          LLVM_PROFILE_FILE: "rust-cov/cov-%m-%p.profraw"
+
+      - name: Compute coverage HTML
+        run: |
+          set -xeo pipefail
+          LIBDIR=$(rustc --print target-libdir)
+          $LIBDIR/../bin/llvm-profdata merge -sparse rust-cov/*.profraw -o cargo-test-rust-cov.profdata
+          $LIBDIR/../bin/llvm-cov export \
+            $( \
+              for file in \
+                $( \
+                  RUSTFLAGS="-Cinstrument-coverage" \
+                    cargo test --tests --no-run --message-format=json \
+                      | jq -r "select(.profile.test == true) | .filenames[]" \
+                ); \
+              do \
+                printf "%s %s " -object $file; \
+              done \
+            ) \
+            -instr-profile=cargo-test-rust-cov.profdata \
+            --ignore-filename-regex='/.cargo/registry' \
+            --ignore-filename-regex='/rustc/' \
+            --ignore-filename-regex='/.rustup/toolchains/' \
+            --ignore-filename-regex='/tests/' --format=lcov > cargo-test.lcov
+
+          genhtml cargo-test.lcov --fail-under-lines 100 -o coverage-html
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-html
+          path: coverage-html

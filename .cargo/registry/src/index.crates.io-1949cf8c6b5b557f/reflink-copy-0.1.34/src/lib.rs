@@ -1,0 +1,313 @@
+//! Some file systems implement COW (copy on write) functionality in order to speed up file copies.
+//! On a high level, the new file does not actually get copied, but shares the same on-disk data
+//! with the source file. As soon as one of the files is modified, the actual copying is done by
+//! the underlying OS.
+//!
+//! This library exposes a single function, `reflink`, which attempts to copy a file using the
+//! underlying OSs' block cloning capabilities. The function signature is identical to `std::fs::copy`.
+//!
+//! At the moment Linux, Android, OSX, iOS, and Windows are supported.
+//!
+//! Note: On Windows, the integrity information features are only available on Windows Server editions
+//! starting from Windows Server 2012. Client versions of Windows do not support these features.
+//! [More Information](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_set_integrity_information)
+//!
+//! As soon as other OSes support the functionality, support will be added.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+mod reflink_block;
+mod reflink_op;
+mod sys;
+
+use std::fs;
+use std::io;
+use std::io::ErrorKind;
+use std::path::Path;
+
+/// Copies a file using COW semantics.
+///
+/// For compatibility reasons with macOS, the target file will be created using `OpenOptions::create_new`.
+/// If you want to overwrite existing files, make sure you manually delete the target file first
+/// if it exists.
+///
+/// ```rust
+/// match reflink_copy::reflink("src.txt", "dest.txt") {
+///     Ok(()) => println!("file has been reflinked"),
+///     Err(e) => println!("error while reflinking: {:?}", e)
+/// }
+/// ```
+///
+/// # Implementation details per platform
+///
+/// ## Linux / Android
+///
+/// Uses `ioctl_ficlone`. Supported file systems include btrfs and XFS (and maybe more in the future).
+/// NOTE that it generates a temporary file and is not atomic.
+///
+/// ## MacOS / OS X / iOS
+///
+/// Uses `clonefile` library function. This is supported on OS X Version >=10.12 and iOS version >= 10.0
+/// This will work on APFS partitions (which means most desktop systems are capable).
+/// If src names a directory, the directory hierarchy is cloned as if each item was cloned individually.
+///
+/// ## Windows
+///
+/// Uses ioctl `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+///
+/// Before the clone, the cached data of the source is written to disk through a read-only view of
+/// the file (`FlushViewOfFile`). Without this, ReFS can give the target zeros where the source has
+/// cached data that is not on disk yet ([details](https://github.com/microsoft/CopyOnWrite/issues/12)).
+///
+/// Supports ReFS on Windows Server and Windows Dev Drives. *Important note*: The windows implementation is currently
+/// untested and probably buggy. Contributions/testers with access to a Windows Server or Dev Drives are welcome.
+/// [More Information on Dev Drives](https://learn.microsoft.com/en-US/windows/dev-drive/#how-does-dev-drive-work)
+///
+/// NOTE that it generates a temporary file and is not atomic.
+#[inline(always)]
+pub fn reflink(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg_attr(feature = "tracing", tracing_attributes::instrument(name = "reflink"))]
+    fn inner(from: &Path, to: &Path) -> io::Result<()> {
+        sys::reflink(from, to).map_err(|err| {
+            // We need to use `fs::symlink_metadata` here because `from.is_file()` traverses
+            // symlinks.
+            add_not_regular_file_context(err, || {
+                fs::symlink_metadata(from).is_ok_and(|m| m.is_file())
+            })
+        })
+    }
+
+    inner(from.as_ref(), to.as_ref())
+}
+
+/// Linux and Windows return an inscrutable error when the source is a directory or a symlink, so
+/// add the real problem to `err` if `is_file` returns `false`.
+///
+/// According to <https://www.manpagez.com/man/2/clonefile/>, macOS otoh can reflink files,
+/// directories and symlinks, so the original error is fine there.
+fn add_not_regular_file_context(err: io::Error, is_file: impl FnOnce() -> bool) -> io::Error {
+    if !cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    )) && !is_file()
+    {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the source is not an existing regular file: {}", err),
+        )
+    } else {
+        err
+    }
+}
+
+fn is_file(file: &fs::File) -> bool {
+    file.metadata().is_ok_and(|m| m.is_file())
+}
+
+/// Reflinks the whole content of the opened file `from` into the opened file `to`.
+///
+/// Unlike [`reflink`], `to` already exists: its content is replaced, so it must be opened for
+/// writing. Its permissions are left untouched, and if the operation fails its content is
+/// unspecified.
+///
+/// ```no_run
+/// use std::fs::File;
+///
+/// fn clone() -> std::io::Result<()> {
+///     let src = File::open("src.txt")?;
+///     let dest = File::create_new("dest.txt")?;
+///     reflink_copy::reflink_file(&src, &dest)
+/// }
+/// ```
+///
+/// # Implementation details per platform
+///
+/// ## Linux / Android
+///
+/// Uses `ioctl_ficlone`. `to` is truncated first, since `FICLONE` never shrinks it.
+///
+/// ## Windows
+///
+/// Uses ioctl `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, with the same restrictions as [`reflink`].
+///
+/// ## Other platforms
+///
+/// Returns an error of kind [`ErrorKind::Unsupported`], including on macOS, whose `clonefile`
+/// can only create a new file.
+#[cfg_attr(
+    feature = "tracing",
+    tracing_attributes::instrument(name = "reflink_file")
+)]
+pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    sys::reflink_file(from, to).map_err(|err| add_not_regular_file_context(err, || is_file(from)))
+}
+
+/// Reflinks the opened file `from` into a new file at `to`.
+///
+/// Same as [`reflink`], except that the source is already opened: `to` is created using
+/// `OpenOptions::create_new`, gets the permissions of `from`, and is removed if the operation
+/// fails.
+///
+/// # Implementation details per platform
+///
+/// Same as [`reflink`], except that macOS uses `fclonefileat`.
+#[inline(always)]
+pub fn reflink_file_to_path(from: &fs::File, to: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg_attr(
+        feature = "tracing",
+        tracing_attributes::instrument(name = "reflink_file_to_path")
+    )]
+    fn inner(from: &fs::File, to: &Path) -> io::Result<()> {
+        sys::reflink_file_to_path(from, to)
+            .map_err(|err| add_not_regular_file_context(err, || is_file(from)))
+    }
+
+    inner(from, to.as_ref())
+}
+
+/// Reflinks the opened file `from` into a new file at `to`, relative to `dir`.
+///
+/// Same as [`reflink_file_to_path`], except that `to` is resolved by [`cap_std`] and can never
+/// escape `dir`: absolute paths, `..` going above `dir` and symlinks pointing outside of it are
+/// rejected.
+///
+/// ```no_run
+/// use cap_std::{ambient_authority, fs::Dir};
+/// use std::fs::File;
+///
+/// fn clone() -> std::io::Result<()> {
+///     let dir = Dir::open_ambient_dir("install-dir", ambient_authority())?;
+///     let src = File::open("src.txt")?;
+///     reflink_copy::reflink_file_to_dir(&src, &dir, "bin/dest.txt")
+/// }
+/// ```
+///
+/// # Implementation details per platform
+///
+/// Same as [`reflink_file_to_path`]. On macOS, the parent of `to` is opened with `cap_std`, then
+/// `fclonefileat` is called with only the last component of `to`.
+#[cfg(all(feature = "cap-std", any(unix, windows)))]
+#[inline(always)]
+pub fn reflink_file_to_dir(
+    from: &fs::File,
+    dir: &cap_std::fs::Dir,
+    to: impl AsRef<Path>,
+) -> io::Result<()> {
+    #[cfg_attr(
+        feature = "tracing",
+        tracing_attributes::instrument(name = "reflink_file_to_dir")
+    )]
+    fn inner(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
+        sys::reflink_file_to_dir(from, dir, to)
+            .map_err(|err| add_not_regular_file_context(err, || is_file(from)))
+    }
+
+    inner(from, dir, to.as_ref())
+}
+
+/// Attempts to reflink a file. If the operation fails, a conventional copy operation is
+/// attempted as a fallback.
+///
+/// If the function reflinked a file, the return value will be `Ok(None)`.
+///
+/// If the function copied a file, the return value will be `Ok(Some(written))`.
+///
+/// If target file already exists, operation fails with [`ErrorKind::AlreadyExists`].
+///
+/// ```rust
+/// match reflink_copy::reflink_or_copy("src.txt", "dest.txt") {
+///     Ok(None) => println!("file has been reflinked"),
+///     Ok(Some(written)) => println!("file has been copied ({} bytes)", written),
+///     Err(e) => println!("an error occured: {:?}", e)
+/// }
+/// ```
+///
+/// # Implementation details per platform
+///
+/// ## MacOS / OS X / iOS
+///
+/// If src names a directory, the directory hierarchy is cloned as if each item was cloned
+/// individually. This method does not provide a fallback for directories, so the fallback will also
+/// fail if reflinking failed. Macos supports reflinking symlinks, which is supported by the
+/// fallback.
+#[inline(always)]
+pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<Option<u64>> {
+    #[cfg_attr(
+        feature = "tracing",
+        tracing_attributes::instrument(name = "reflink_or_copy")
+    )]
+    fn inner(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+        if let Err(err) = sys::reflink(from, to) {
+            match err.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => {
+                    return Err(err);
+                }
+                _ => {}
+            }
+
+            #[cfg(feature = "tracing")]
+            tracing::warn!(?err, "Failed to reflink, fallback to fs::copy");
+
+            fs::copy(from, to).map(Some).map_err(|err| {
+                // Both regular files and symlinks to regular files can be copied, so unlike
+                // `reflink` we don't want to report invalid input on both files and symlinks
+                if from.is_file() {
+                    err
+                } else {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("the source path is not an existing regular file: {}", err),
+                    )
+                }
+            })
+        } else {
+            Ok(None)
+        }
+    }
+
+    inner(from.as_ref(), to.as_ref())
+}
+/// Checks whether reflink is supported on the filesystem for the specified source and target paths.
+///
+/// This function verifies that both paths are on the same volume and that the filesystem supports
+/// reflink.
+///
+/// > Note: Currently the function works only for windows. It returns `Ok(ReflinkSupport::Unknown)`
+/// > for any other platform.
+///
+/// # Example
+/// ```
+/// fn main() -> std::io::Result<()> {
+///     let support = reflink_copy::check_reflink_support("C:\\path\\to\\file", "C:\\path\\to\\another_file")?;
+///     println!("{support:?}");
+///     let support = reflink_copy::check_reflink_support("path\\to\\folder", "path\\to\\another_folder")?;
+///     println!("{support:?}");
+///     Ok(())
+/// }
+/// ```
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn check_reflink_support(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> io::Result<ReflinkSupport> {
+    #[cfg(windows)]
+    return sys::check_reflink_support(from, to);
+    #[cfg(not(windows))]
+    Ok(ReflinkSupport::Unknown)
+}
+
+/// Enum indicating the reflink support status.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReflinkSupport {
+    /// Reflink is supported.
+    Supported,
+    /// Reflink is not supported.
+    NotSupported,
+    /// Reflink support is unconfirmed.
+    Unknown,
+}
+
+pub use reflink_block::ReflinkBlockBuilder;
+pub use reflink_op::ReflinkOp;
