@@ -8,7 +8,7 @@ steps:
   - name: Install Buildozer
 run: |
      sudo apt update
-     sudo apt install -y python3-pip git.
+     sudo apt install -y python3-pip git
      pip install --break-system-packages buildozer
 - name: Build APK
     run: buildozer android debug
