@@ -9,6 +9,6 @@ steps:
 run: |
      sudo apt-get update && sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtoolpkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
      sudo dpkg --add-architecture i386 && sudo apt-get update && sudo apt-get install -y zlib1g:i386 libstdc++6:i386
-     pip install --break-system-packages buildozer
+pip install --break-system-packages buildozer
 - name: Build APK
 runs: buildozer android debug
